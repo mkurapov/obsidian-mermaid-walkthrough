@@ -129,6 +129,10 @@
 .mw-root button.mw-tab[aria-selected="true"] { color: var(--mw-ink); border-bottom-color: var(--mw-accent); }
 .mw-tab .mw-count { margin-left: 6px; font-weight: normal; font-variant-numeric: tabular-nums; color: var(--text-faint); }
 
+/* The stage, with the step notes panel beside it (or under it when the walkthrough is narrow). */
+.mw-root { container-type: inline-size; }
+.mw-main { flex: 1; min-height: 0; display: flex; }
+.mw-stagebox { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .mw-stage { flex: 1; min-height: 0; overflow: auto; }
 .mw-diagram {
   --n: 1;
@@ -382,6 +386,66 @@
 /* The tab and the step box share one width and meet edge to edge. */
 .mw-mcard .mw-cond + .mw-label { width: 100%; justify-content: flex-start; border-top-left-radius: 0; border-top-right-radius: 0; }
 .mw-mcard .mw-cond .mw-kind { font-weight: normal; color: var(--text-faint); }
+
+/* ---- Step notes: the %% comment above the current step, and any file it links to ---- */
+
+.mw-aside {
+  /* A dragged width (--mw-aside-w) still leaves the diagram at least 240px. */
+  flex: 0 0 min(var(--mw-aside-w, clamp(260px, 38%, 560px)), calc(100% - 240px)); min-width: 0; box-sizing: border-box; overflow: auto;
+  padding: 14px 16px 24px; border-left: var(--mw-border) solid var(--mw-line);
+  font-size: var(--mw-text); user-select: text;
+}
+/* The resize handle straddles the panel's left border, over a wider hit area than the line it shows. */
+.mw-aside-handle {
+  position: relative; z-index: 7; flex: none; width: 9px; margin-inline: -1px -8px; /* mostly over the panel, clear of the stage's scrollbar */
+  cursor: col-resize; touch-action: none;
+}
+.mw-aside-handle::after {
+  content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 3px;
+  background: var(--mw-accent); opacity: 0; transition: opacity var(--mw-duration) var(--mw-ease);
+}
+.mw-aside-handle:hover::after, .mw-resizing .mw-aside-handle::after { opacity: 1; }
+.mw-main:has(> .mw-aside[hidden]) > .mw-aside-handle { display: none; }
+/* While dragging, the cursor stays and text doesn't get selected, wherever the pointer goes. */
+.mw-root.mw-resizing, .mw-root.mw-resizing * { cursor: col-resize; user-select: none; }
+@container (max-width: 720px) {
+  .mw-aside-handle { display: none; }
+  .mw-main { flex-direction: column; }
+  .mw-aside { flex: 0 0 40%; border-left: 0; border-top: var(--mw-border) solid var(--mw-line); }
+}
+.mw-aside-step {
+  display: flex; gap: 6px; align-items: baseline; margin-bottom: 10px;
+  font-weight: var(--mw-weight-strong); white-space: pre-line;
+}
+.mw-aside-step .mw-num { color: var(--mw-accent); }
+.mw-aside-empty { color: var(--mw-muted); font-size: var(--mw-text-small); }
+.mw-aside-comment { font-size: var(--font-text-size); }
+.mw-aside-comment > :first-child { margin-top: 0; }
+.mw-aside-comment > :last-child { margin-bottom: 0; }
+.mw-aside-file {
+  margin-top: 12px; border: var(--mw-border) solid var(--mw-line); border-radius: var(--mw-radius-group); overflow: hidden;
+}
+.mw-aside-file > .mw-aside-empty { padding: 6px 12px; border-top: var(--mw-border) solid var(--mw-line); }
+.mw-root a.mw-aside-filehead {
+  display: flex; align-items: center; gap: 6px; padding: 6px 10px;
+  background: var(--background-secondary); border-bottom: var(--mw-border) solid var(--mw-line);
+  color: var(--mw-muted); font-size: var(--mw-text-small); text-decoration: none; cursor: pointer;
+}
+.mw-root a.mw-aside-filehead:hover { color: var(--mw-ink); }
+.mw-aside-fileicon { display: inline-flex; flex: none; }
+.mw-aside-fileicon svg { width: 14px; height: 14px; }
+.mw-aside-filename { font-weight: var(--font-medium); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mw-aside-subpath { flex: none; color: var(--text-faint); }
+.mw-aside-filebody { padding: 4px 12px; font-size: var(--font-text-size); overflow-x: auto; }
+.mw-aside-filebody.markdown-rendered > :first-child { margin-top: 8px; }
+.mw-aside-filebody img, .mw-aside-filebody video, .mw-aside-filebody audio { display: block; max-width: 100%; margin: 8px auto; }
+.mw-aside-filebody.mw-aside-code { padding: 0; }
+.mw-aside-code pre { margin: 0; border-radius: 0; }
+
+/* Marks a step that has a note, on its label in the sequence and on the map */
+.mw-cmt { display: inline-flex; align-self: center; flex: none; color: var(--text-faint); }
+.mw-cmt svg { width: 12px; height: 12px; }
+.mw-row.mw-active .mw-cmt, .mw-label-on .mw-cmt { color: var(--mw-accent); }
 
 /* ---- Inline: the "View walkthrough" button on a rendered diagram, and the walkthrough that replaces it ---- */
 .mw-host { position: relative; }

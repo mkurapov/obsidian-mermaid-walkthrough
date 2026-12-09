@@ -71,6 +71,7 @@ To switch it without opening settings, run **Mermaid Walkthrough: Toggle inline 
 | `Home` / `End` | First / last step |
 | `Esc` | Show all (no step highlighted) |
 | `m` | Switch between Sequence and Map |
+| `n` | Hide or show the step notes panel |
 | `1`–`9` | Switch to diagram tab (beside the note) |
 
 **Next step** and **Previous step** are also commands for the walkthrough beside the note, so you can bind them to hotkeys that work outside the pane.
@@ -114,6 +115,36 @@ sequenceDiagram
     B-->>A: Hi
 ```
 ````
+
+## Step notes
+
+![Panel](./docs/assets/panel.gif)
+
+Put a `%%` comment on the line above a message or note to attach a note to that step. While the diagram has any notes, a panel beside the diagram (or below it, when the walkthrough is narrow) shows the current step's note. Steps with a note have a small icon on their label. Mermaid ignores the comments, so the diagram renders as before.
+
+If the comment links to a file in your vault, the panel shows that file's contents:
+
+- `[[Note]]`, `[[Note#Heading]]` or `[[Note#^block]]`: the note, or just that section, rendered as Markdown.
+- `[[api.ts]]`, `[label](src/api.ts)` or just a path on its own line, like `src/api.ts#L10-L20`: a code file, highlighted, or just those lines.
+- Images, audio and video show inline.
+
+Click a file's name to open it. Several comment lines in a row form one note, and any other text in it shows above the files.
+
+````markdown
+```mermaid
+sequenceDiagram
+    participant A as Alice
+    participant B as Bob
+
+    %% Alice opens with her public key.
+    %% [[Handshake#Key exchange]]
+    A->>B: Hello
+    %% src/server/handshake.ts#L40-L72
+    B-->>A: Hi
+```
+````
+
+A `%%` comment straight after `rect` still names the phase. Press `n` or the panel button in the toolbar to hide or show the panel. Drag its left edge to resize it, or double-click the edge to reset its width.
 
 `box` groups become the coloured participant groups in both views. `loop`, `alt`, `opt`, `par`, `critical` and `break` blocks show as labelled sections inside their phase. Other notes are steps like any message.
 

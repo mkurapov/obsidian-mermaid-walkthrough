@@ -10,6 +10,10 @@ const {
   editorInfoField,
   setIcon,
   debounce,
+  MarkdownRenderer,
+  Keymap,
+  parseLinktext,
+  resolveSubpath,
 } = require("obsidian");
 const { ViewPlugin } = require("@codemirror/view");
 
@@ -75,6 +79,12 @@ function parse(src) {
   };
 
   let unnamedRect = null; // a rect waiting for a %% comment to name it
+  let pending = []; // %% comment lines waiting for the step below them
+  const take = () => {
+    const c = pending.join("\n");
+    pending = [];
+    return c || null;
+  };
   src
     .replace(/\r/g, "")
     .split("\n")
@@ -84,16 +94,20 @@ function parse(src) {
       if (!line) return;
       if (line.startsWith("%%")) {
         // Mermaid ignores comments, so "%% Prefunding" straight after a rect names the phase
-        // without changing how the diagram renders.
-        if (unnamedRect && !line.startsWith("%%{"))
-          unnamedRect.text = clean(line.slice(2));
-        unnamedRect = null;
+        // without changing how the diagram renders. Any other comment belongs to the step below it.
+        const text = line.slice(2).trim();
+        if (line.startsWith("%%{")) unnamedRect = null;
+        else if (unnamedRect) {
+          unnamedRect.text = clean(text);
+          unnamedRect = null;
+        } else if (text) pending.push(text);
         return;
       }
       unnamedRect = null;
       if ((r = line.match(/^box\b(.*)$/))) {
         const { color, label } = splitBoxColor(r[1]);
         box = { label, color, members: [] };
+        pending = [];
         m.boxes.push(box);
         stack.push("box");
         return;
@@ -106,6 +120,7 @@ function parse(src) {
       }
       if (IGNORE_RE.test(line)) return;
       if ((r = line.match(PART_RE))) {
+        pending = [];
         ensure(r[2], r[3], r[1]);
         return;
       }
@@ -116,6 +131,7 @@ function parse(src) {
           pos: r[1].toLowerCase(),
           ids,
           text: clean(r[3]),
+          comment: take(),
         });
         return;
       }
@@ -144,6 +160,7 @@ function parse(src) {
           from: ensure(r[1]),
           to: ensure(r[3]),
           text: clean(r[4] || ""),
+          comment: take(),
           dashed: arrow.startsWith("--") || arrow.startsWith("<<--"),
           head: /x$/.test(arrow)
             ? "cross"
@@ -155,6 +172,7 @@ function parse(src) {
         });
         return;
       }
+      pending = [];
       m.skipped.push(`line ${i + 1}: ${line}`);
     });
 
@@ -171,6 +189,7 @@ function parse(src) {
   // and each heading remembers the item that closes it (`close`).
   const open = []; // {ii, note}: open rects, blocks and note-headed sub-flows, innermost last
   let at = 0;
+  let carry = null; // a comment above a note that became a heading passes to the step after it
   const pop = () => {
     const o = open.pop();
     if (o) m.items[o.ii].close = at;
@@ -187,6 +206,8 @@ function parse(src) {
     }
     if (spansAll(it)) {
       Object.assign(it, { type: "section", note: true });
+      if (it.comment) carry = it.comment;
+      delete it.comment;
       closeNotes();
       open.push({ ii, note: true });
       return;
@@ -199,6 +220,8 @@ function parse(src) {
       open.push({ ii, note: false });
       return;
     }
+    if (carry && !it.comment) it.comment = carry;
+    carry = null;
     it.step = m.steps.length;
     it.section = open.length ? open[open.length - 1].ii : null;
     // The innermost rect or spanning note around it, even when an alt or loop sits in between.
@@ -440,6 +463,60 @@ function spanEl(row, lo, hi, k) {
 function appendStepLabel(el, it) {
   el.createSpan({ cls: "mw-num", text: String(it.step + 1) });
   el.createSpan({ text: it.text });
+  if (it.comment)
+    setIcon(
+      el.createSpan({ cls: "mw-cmt", attr: { "aria-label": "Has a note" } }),
+      "message-square-text",
+    );
+}
+
+// ---- Step notes: a %% comment above a step, and any file it links to, shown beside the diagram ----
+
+const IMAGE_EXT = new Set(
+  "png jpg jpeg gif bmp svg webp avif".split(" "),
+);
+const MEDIA_EXT = {
+  ...Object.fromEntries("mp3 wav m4a ogg flac".split(" ").map((e) => [e, "audio"])),
+  ...Object.fromEntries("mp4 webm mov mkv ogv".split(" ").map((e) => [e, "video"])),
+};
+const MAX_TEXT = 200000; // characters of a linked text file to show
+const LINE_RE = /^#L(\d+)(?:-L?(\d+))?$/i; // #L10 or #L10-L20 (or #L10-20) on a code file
+
+// The files a comment links to, as [[wikilinks]], [markdown](links) or a line that is just a vault
+// path, and the comment's text: "" when it is nothing but those links, so only the files show.
+function commentLinks(app, comment, sourcePath) {
+  const links = [];
+  const add = (target, alias) => {
+    const { path, subpath } = parseLinktext(target.trim());
+    const file =
+      path && app.metadataCache.getFirstLinkpathDest(path, sourcePath);
+    if (!file) return false;
+    links.push({ file, subpath, alias: alias || "" });
+    return true;
+  };
+  const kept = [];
+  let words = "";
+  comment.split("\n").forEach((line) => {
+    const t = line.trim();
+    // src/api.ts or src/api.ts#L10-L20 on a line of its own
+    if (/^\S+$/.test(t) && !/[[\]()]/.test(t) && add(t)) return;
+    kept.push(line);
+    words += line
+      .replace(/!?\[\[([^\]|]+)(?:\|([^\]]*))?\]\]/g, (all, target, alias) =>
+        add(target, alias) ? "" : all,
+      )
+      .replace(/!?\[([^\]]*)\]\(<?([^)>]+?)>?\)/g, (all, alias, target) => {
+        if (/^[a-z][a-z0-9+.-]*:/i.test(target)) return all; // a web or app URL stays a link
+        try {
+          target = decodeURI(target);
+        } catch (e) {}
+        return add(target, alias) ? "" : all;
+      });
+  });
+  return {
+    text: /[\p{L}\p{N}]/u.test(words) ? kept.join("\n").trim() : "",
+    links,
+  };
 }
 
 // ---- Map: boxes and participant cards you arrange yourself, with elbow arrows between them ----
@@ -610,6 +687,12 @@ class Walkthrough extends Component {
     this.zoom = null; // map zoom; null means fit to the pane on first show
     this.uid = Math.random().toString(36).slice(2, 8); // keeps SVG marker ids unique per pane
     this.reloadSoon = debounce(() => this.reload(true), 250, true);
+    this.asideFiles = new Set(); // paths of the files the step notes panel shows
+    this.asideReloadSoon = debounce(
+      () => this.model && this.applyAside(true),
+      300,
+      true,
+    );
     this.saveViewSoon = debounce(() => this.saveView(), 400, true);
     this.build();
   }
@@ -654,6 +737,11 @@ class Walkthrough extends Component {
       ["sequence", "Sequence"],
       ["map", "Map"],
     ].map(([mode, text]) => button(seg, [], { "data-mode": mode }, text));
+    this.els.asideBtn = button(controls, ["mw-icon"], {
+      "aria-label": "Show step notes (N)",
+      "aria-pressed": "true",
+    });
+    this.els.asideBtn.hidden = true;
     if (this.opts.inline) {
       const close = button(controls, ["mw-icon"], {
         "aria-label": "Close walkthrough",
@@ -695,9 +783,18 @@ class Walkthrough extends Component {
       "Reset layout",
     );
 
-    this.els.stage = root.createDiv("mw-stage");
+    const main = root.createDiv("mw-main");
+    const stagebox = main.createDiv("mw-stagebox");
+    this.els.stage = stagebox.createDiv("mw-stage");
     this.els.diagram = this.els.stage.createDiv("mw-diagram");
-    this.els.phase = root.createDiv({
+    const handle = main.createDiv({
+      cls: "mw-aside-handle",
+      attr: { "aria-hidden": "true" },
+    });
+    this.els.aside = main.createEl("aside", { cls: "mw-aside" });
+    this.els.aside.hidden = true;
+    this.setAsideWidth(this.plugin.settings.asideWidth);
+    this.els.phase = stagebox.createDiv({
       cls: "mw-phase",
       attr: { "aria-live": "polite" },
     });
@@ -706,6 +803,56 @@ class Walkthrough extends Component {
       this.els.mapbar.hidden =
       this.els.phase.hidden =
         true;
+
+    // Drag the panel's left edge to resize it; double-click it to go back to the default width.
+    this.registerDomEvent(handle, "pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      handle.setPointerCapture(e.pointerId);
+      this.root.addClass("mw-resizing");
+      const { right, width } = main.getBoundingClientRect();
+      let frame = 0;
+      const move = (ev) => {
+        this.setAsideWidth(Math.min(right - ev.clientX, width - 240));
+        if (!frame)
+          frame = requestAnimationFrame(() => {
+            frame = 0;
+            this.onResize();
+          });
+      };
+      const up = () => {
+        handle.removeEventListener("pointermove", move);
+        handle.removeEventListener("pointerup", up);
+        handle.removeEventListener("pointercancel", up);
+        this.root.removeClass("mw-resizing");
+        this.saveAsideWidth(this.asideWidth);
+      };
+      handle.addEventListener("pointermove", move);
+      handle.addEventListener("pointerup", up);
+      handle.addEventListener("pointercancel", up);
+    });
+    this.registerDomEvent(handle, "dblclick", () => this.saveAsideWidth(null));
+
+    setIcon(this.els.asideBtn, "panel-right");
+    this.registerDomEvent(this.els.asideBtn, "click", () => this.toggleAside());
+    // Links in a note or a linked file open the way they would in the note itself.
+    this.registerDomEvent(this.els.aside, "click", (e) => {
+      const a = e.target.closest("a.internal-link, a.mw-aside-filehead");
+      if (!a) return;
+      e.preventDefault();
+      const href = a.dataset.href || a.getAttribute("href");
+      if (href)
+        this.app.workspace.openLinkText(
+          href,
+          this.file ? this.file.path : "",
+          Keymap.isModEvent(e),
+        );
+    });
+    this.registerEvent(
+      this.app.vault.on("modify", (f) => {
+        if (this.asideFiles.has(f.path)) this.asideReloadSoon();
+      }),
+    );
 
     setIcon(this.els.prev, "chevron-left");
     setIcon(this.els.next, "chevron-right");
@@ -893,6 +1040,8 @@ class Walkthrough extends Component {
     this.els.readout.textContent = "";
     this.els.phase.hidden = true;
     this.els.counter.textContent = "– / 0";
+    this.els.asideBtn.hidden = this.els.aside.hidden = true;
+    this.clearAside();
     this.els.prev.disabled =
       this.els.next.disabled =
       this.els.overview.disabled =
@@ -1017,6 +1166,12 @@ class Walkthrough extends Component {
         e.preventDefault();
         this.overview();
         break;
+      case "n":
+      case "N":
+        if (this.els.asideBtn.hidden) break;
+        e.preventDefault();
+        this.toggleAside();
+        break;
       case "m":
       case "M":
         e.preventDefault();
@@ -1040,6 +1195,8 @@ class Walkthrough extends Component {
     const steps = model.steps;
     const total = steps.length;
     const on = this.cur >= 0 && this.cur < total;
+    // First, since showing or hiding the panel changes the width everything below is measured at.
+    this.applyAside();
     dg.classList.toggle("mw-stepping", on);
     dg.querySelectorAll(
       ".mw-active, .mw-on, .mw-from, .mw-to, .mw-noteon, .mw-current",
@@ -1179,6 +1336,174 @@ class Walkthrough extends Component {
     this.els.prev.disabled = !total || this.cur <= 0;
     this.els.next.disabled = !total || this.cur >= total - 1;
     this.els.overview.setAttribute("aria-pressed", String(!on));
+  }
+
+  // ---- Step notes panel ----
+
+  // `w` in pixels, or null for the default width. CSS keeps it from squeezing the diagram out.
+  setAsideWidth(w) {
+    this.asideWidth = w ? Math.max(220, Math.round(w)) : null;
+    if (this.asideWidth)
+      this.root.style.setProperty("--mw-aside-w", this.asideWidth + "px");
+    else this.root.style.removeProperty("--mw-aside-w");
+  }
+
+  // Remembers the width and applies it to every open walkthrough.
+  saveAsideWidth(w) {
+    this.plugin.settings.asideWidth = w ? Math.max(220, Math.round(w)) : null;
+    this.plugin.saveSettings();
+    this.plugin.eachWalkthrough((wt) => {
+      wt.setAsideWidth(this.plugin.settings.asideWidth);
+      if (wt.model) wt.onResize();
+    });
+  }
+
+  toggleAside() {
+    this.plugin.settings.aside = !this.plugin.settings.aside;
+    this.plugin.saveSettings();
+    this.plugin.eachWalkthrough((wt) => {
+      if (!wt.model) return;
+      wt.applyAside();
+      wt.onResize();
+    });
+  }
+
+  // Shows the panel while the diagram has any step notes (and it isn't switched off), and fills it
+  // with the current step's note. It stays up on steps without one, so the diagram doesn't jump.
+  applyAside(force) {
+    const model = this.model;
+    const total = model ? model.steps.filter((s) => s.comment).length : 0;
+    const on = this.plugin.settings.aside;
+    this.els.asideBtn.hidden = !total;
+    this.els.asideBtn.setAttribute("aria-pressed", String(on));
+    this.els.aside.hidden = !total || !on;
+    if (this.els.aside.hidden) {
+      this.clearAside();
+      return;
+    }
+    const st = this.cur >= 0 ? model.steps[this.cur] : null;
+    const key = `${this.active}:${this.cur}:${st ? st.text + st.comment : total}`;
+    if (!force && key === this.asideKey) return;
+    this.asideKey = key;
+    this.renderAside(st, total);
+  }
+
+  clearAside() {
+    this.asideKey = null;
+    this.asideToken = (this.asideToken || 0) + 1; // drops any render still in flight
+    if (this.asideComp) this.removeChild(this.asideComp);
+    this.asideComp = null;
+    this.asideFiles = new Set();
+    this.els.aside.empty();
+  }
+
+  async renderAside(st, total) {
+    this.clearAside();
+    const token = this.asideToken;
+    const comp = (this.asideComp = this.addChild(new Component()));
+    const el = this.els.aside;
+    el.scrollTop = 0;
+    if (!st) {
+      el.createDiv({
+        cls: "mw-aside-empty",
+        text: `${total} of ${this.model.steps.length} steps have notes. Step through the diagram to read them here.`,
+      });
+      return;
+    }
+    const head = el.createDiv("mw-aside-step");
+    head.createSpan({ cls: "mw-num", text: String(st.step + 1) });
+    head.createSpan({ text: st.text });
+    if (!st.comment) {
+      el.createDiv({ cls: "mw-aside-empty", text: "No note on this step." });
+      return;
+    }
+    const sourcePath = this.file ? this.file.path : "";
+    const { text, links } = commentLinks(this.app, st.comment, sourcePath);
+    if (text) {
+      const body = el.createDiv({ cls: ["mw-aside-comment", "markdown-rendered"] });
+      await MarkdownRenderer.render(this.app, text, body, sourcePath, comp);
+    }
+    for (const link of links) {
+      if (token !== this.asideToken) return;
+      this.asideFiles.add(link.file.path);
+      await this.renderLinkedFile(el.createDiv("mw-aside-file"), link, comp);
+    }
+  }
+
+  // One linked file: a header that opens it, then its contents. A note renders as markdown (just the
+  // section a #heading or #^block points at), a code file as a highlighted block (just the lines an
+  // #L10-L20 points at), and images, audio and video as themselves.
+  async renderLinkedFile(card, link, comp) {
+    const { file, subpath, alias } = link;
+    const ext = file.extension.toLowerCase();
+    const lines = ext !== "md" && subpath ? subpath.match(LINE_RE) : null;
+    const head = card.createEl("a", {
+      cls: "mw-aside-filehead",
+      // Only notes can open at a heading; other files open whole.
+      attr: { href: "#", "data-href": file.path + (lines ? "" : subpath), title: "Open " + file.path },
+    });
+    setIcon(
+      head.createSpan("mw-aside-fileicon"),
+      ext === "md" ? "file-text" : IMAGE_EXT.has(ext) ? "image" : "file-code",
+    );
+    head.createSpan({ cls: "mw-aside-filename", text: alias || file.path });
+    if (subpath && !alias)
+      head.createSpan({ cls: "mw-aside-subpath", text: subpath.replace(/^#\^?/, "") });
+    const body = card.createDiv("mw-aside-filebody");
+
+    if (IMAGE_EXT.has(ext)) {
+      body.createEl("img", { attr: { src: this.app.vault.getResourcePath(file), alt: file.name } });
+      return;
+    }
+    if (MEDIA_EXT[ext]) {
+      body.createEl(MEDIA_EXT[ext], {
+        attr: { src: this.app.vault.getResourcePath(file), controls: "" },
+      });
+      return;
+    }
+    if (ext === "pdf") {
+      body.createDiv({ cls: "mw-aside-empty", text: "Click the name above to open this PDF." });
+      return;
+    }
+    let src;
+    try {
+      src = await this.app.vault.cachedRead(file);
+    } catch (e) {
+      body.createDiv({ cls: "mw-aside-empty", text: `Couldn’t read ${file.path}.` });
+      return;
+    }
+    let truncated = false;
+    if (ext === "md") {
+      const cache = subpath && this.app.metadataCache.getFileCache(file);
+      const at = cache && resolveSubpath(cache, subpath);
+      if (at) src = src.slice(at.start.offset, at.end ? at.end.offset : undefined);
+    } else if (lines) {
+      const from = Math.max(1, +lines[1]);
+      const to = Math.max(from, +(lines[2] || lines[1]));
+      src = src.split("\n").slice(from - 1, to).join("\n");
+    }
+    if (src.length > MAX_TEXT) {
+      src = src.slice(0, MAX_TEXT);
+      truncated = true;
+    }
+    if (ext === "md") {
+      body.addClass("markdown-rendered");
+      await MarkdownRenderer.render(this.app, src, body, file.path, comp);
+    } else {
+      body.addClass("mw-aside-code");
+      // A fence longer than any backtick run inside, so the file can't close it early.
+      const runs = src.match(/`{3,}/g) || [];
+      const fence = "`".repeat(Math.max(3, ...runs.map((r) => r.length + 1)));
+      await MarkdownRenderer.render(
+        this.app,
+        `${fence}${ext}\n${src.replace(/\n$/, "")}\n${fence}`,
+        body,
+        file.path,
+        comp,
+      );
+    }
+    if (truncated)
+      card.createDiv({ cls: "mw-aside-empty", text: "Long file: showing the start only." });
   }
 
   // ---- Map layout ----
@@ -1883,7 +2208,7 @@ class SettingsTab extends PluginSettingTab {
 module.exports = class MermaidWalkthroughPlugin extends Plugin {
   async onload() {
     this.settings = Object.assign(
-      { mode: "sequence", inline: false, layouts: {}, views: {} },
+      { mode: "sequence", inline: false, aside: true, asideWidth: null, layouts: {}, views: {} },
       await this.loadData(),
     );
     this.inlines = new Set(); // every rendered sequence diagram with a View walkthrough button
@@ -1961,6 +2286,14 @@ module.exports = class MermaidWalkthroughPlugin extends Plugin {
     });
   }
 
+  // Every open walkthrough: the pane's and each one open inline in a note.
+  eachWalkthrough(fn) {
+    this.app.workspace.getLeavesOfType(VIEW_TYPE).forEach((leaf) => {
+      if (leaf.view instanceof WalkthroughView && leaf.view.wt) fn(leaf.view.wt);
+    });
+    this.inlines.forEach((inline) => inline.wt && fn(inline.wt));
+  }
+
   withView(checking, fn) {
     const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0];
     const view = leaf && leaf.view;
@@ -1992,3 +2325,4 @@ module.exports.renderDiagram = renderDiagram;
 module.exports.renderMap = renderMap;
 module.exports.defaultLayout = defaultLayout;
 module.exports.route = route;
+module.exports.commentLinks = commentLinks;
