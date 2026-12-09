@@ -405,7 +405,6 @@
   background: var(--mw-accent); opacity: 0; transition: opacity var(--mw-duration) var(--mw-ease);
 }
 .mw-aside-handle:hover::after, .mw-resizing .mw-aside-handle::after { opacity: 1; }
-.mw-main:has(> .mw-aside[hidden]) > .mw-aside-handle { display: none; }
 /* While dragging, the cursor stays and text doesn't get selected, wherever the pointer goes. */
 .mw-root.mw-resizing, .mw-root.mw-resizing * { cursor: col-resize; user-select: none; }
 @container (max-width: 720px) {
